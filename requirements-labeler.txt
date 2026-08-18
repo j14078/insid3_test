@@ -1,0 +1,23 @@
+# INSID3 ラベラー（src/insid3_labeler）の依存関係。
+# upstream の requirements.txt（CUDA 前提）とは別に管理する。
+
+numpy>=1.26
+pillow>=10.0
+gradio>=6.0
+opencv-python-headless>=4.9
+
+# --- INSID3 バックエンドに必要（--mock なら不要）---
+# torch / torchvision は環境に合わせて別途入れること。
+#   GPU (CUDA 12.6): pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+#   CPU            : pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+einops>=0.8
+scikit-learn>=1.5
+pycocotools>=2.0        # upstream の utils/data.py が import する
+tqdm>=4.60
+termcolor>=1.1.0
+torchmetrics>=0.11
+matplotlib
+
+# --- 開発用 ---
+pytest>=8.0
+pyyaml>=6.0

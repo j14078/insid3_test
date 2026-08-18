@@ -1,0 +1,12 @@
+.idea
+__pycache__
+.vscode
+.spyproject
+output
+data
+pretrain
+CRF
+# --- ラベラー（src/insid3_labeler）用に追記 ---
+.venv/
+.pytest_cache/
+*.pyc
