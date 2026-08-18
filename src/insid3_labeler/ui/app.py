@@ -28,7 +28,7 @@ from .overlay import burn_confirmed, draw_click_points, overlay_edit_mask
 logger = logging.getLogger(__name__)
 
 # 参照バンク一覧の列。
-REFERENCE_COLUMNS = ["id", "クラス", "種別", "面積比", "由来画像"]
+REFERENCE_COLUMNS = ["id", "クラス", "種別", "面積比", "修正率", "由来画像"]
 
 # 確定インスタンス一覧の列。
 INSTANCE_COLUMNS = ["#", "クラス", "面積(px)", "スコア", "由来"]
@@ -117,6 +117,11 @@ def build_app(session: LabelSession) -> gr.Blocks:
                 ref.class_name,
                 "種" if ref.is_seed() else "採用",
                 f"{ref.area_ratio * 100:.2f}%",
+                # クリックを使わずに作った参照は測れないので "-"。
+                # 0%（直す必要が無かった）と区別が付くようにしておく。
+                "-"
+                if ref.click_correction_rate is None
+                else f"{ref.click_correction_rate * 100:.0f}%",
                 Path(ref.source_image).name if ref.source_image else "-",
             ]
             for ref in session.bank.references
@@ -166,12 +171,36 @@ def build_app(session: LabelSession) -> gr.Blocks:
         """参照づくりの残り枚数と、一括処理に回せる枚数。"""
         remaining, total = session.reference_progress()
         pending = session.autorun_pending()
-        return (
+        text = (
             f"**参照候補 残り {remaining} / {total} 枚**　"
             f"（一括処理に回せる画像: {pending} 枚）\n\n"
             "難しい形状は「⏭ 参照にしない」で飛ばして構いません。"
             "飛ばした画像も一括処理の対象になり、あとでレビューから直せます。"
         )
+        return text + _click_correction_note()
+
+    def _click_correction_note() -> str:
+        """クリック領域の平均修正率。クリック選択が効いているかの目安。
+
+        **1 件ごとの値ではなく平均を出す。** 1 枚だけ手こずったのか、
+        そもそもクリックで対象を指せていないのかは、続けて見ないと分からない。
+        """
+        rates = session.bank.click_correction_rates()
+        if not rates:
+            return ""
+
+        mean = sum(rates) / len(rates)
+        note = (
+            f"\n\nクリック領域の修正率: **平均 {mean * 100:.0f}%**"
+            f"（測れた参照 {len(rates)} 件）"
+        )
+        if mean >= CLICK_CORRECTION_WARN:
+            note += (
+                "　⚠️ クリックで取れる塊が対象と合っていません。"
+                "毎回ブラシで大きく直しているなら、INSID3 が対象を"
+                "1 つの塊として見えていないということです。"
+            )
+        return note
 
     def stats_markdown() -> str:
         stats = session.stats()
@@ -610,7 +639,12 @@ def build_app(session: LabelSession) -> gr.Blocks:
             session.set_draft_mask(mask)
             if session.draft_mask is None:
                 return refresh("塗られていないので、選択は空のままです。")
-            return refresh(f"ブラシの内容を反映しました（{int(mask.sum())} px）。")
+
+            message = f"ブラシの内容を反映しました（{int(mask.sum())} px）。"
+            rate = session.draft_correction_rate()
+            if rate is not None:
+                message += f" クリックで取れた領域から {rate * 100:.0f}% 直しました。"
+            return refresh(message)
 
         def register_reference(class_name, annotate):
             if not class_name or not str(class_name).strip():
@@ -833,10 +867,15 @@ def build_app(session: LabelSession) -> gr.Blocks:
             if not old or not new:
                 return refresh("対象クラスと新しい名前を入力してください。")
             try:
-                updated = session.project.rename_class(old, new.strip())
+                # session 側を通す。project.rename_class を直接呼ぶと
+                # 参照バンクと保持中の候補が旧名のまま取り残される。
+                updated, renamed = session.rename_class(old, new.strip())
             except ValueError as exc:
                 return refresh(f"改名できません: {exc}")
-            return refresh(f"{old} → {new} に改名しました（{updated} 件更新）。")
+            return refresh(
+                f"{old} → {new} に改名しました"
+                f"（インスタンス {updated} 件 / 参照 {renamed} 件を更新）。"
+            )
 
         def remove_class(name):
             if not name:
@@ -1106,6 +1145,10 @@ def _mask_from_editor(value) -> np.ndarray | None:
 
     return mask
 
+
+# クリック領域の平均修正率がこれを超えたら警告を出す。半分以上を人が
+# 描き直しているなら、クリック選択は補助として機能していない。
+CLICK_CORRECTION_WARN = 0.5
 
 # 参照づくり・形状編集のブラシ色（UI 側の gr.Brush と一致させること）。
 BRUSH_RGB = (0, 255, 136)

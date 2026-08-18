@@ -37,6 +37,18 @@ def is_auto_derived(source: str) -> bool:
     return source in AUTO_SOURCES
 
 
+# 人が足したとみなす source。ゼロから描いたもの（manual）だけでなく、
+# レビュー中に推論候補を採用したもの（insid3）も含める。どちらも
+# 「一括処理が出さなかったものを人が足した」操作であり、
+# insid3 を落とすと修正量が実際より少なく見える（採用しても 0 件と出る）。
+HUMAN_ADDED_SOURCES = frozenset({SOURCE_MANUAL, SOURCE_INSID3})
+
+
+def is_human_added(source: str) -> bool:
+    """人がレビュー中に足したインスタンスか。"""
+    return source in HUMAN_ADDED_SOURCES
+
+
 @dataclass(slots=True)
 class Instance:
     """確定した 1 インスタンスのマスク。"""

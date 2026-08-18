@@ -55,6 +55,13 @@ class Reference:
     kind: str = SEED
     created_at: str = ""
 
+    # 参照づくりで、クリックで取れた領域を人がブラシでどれだけ直したか（0〜1）。
+    # None は「クリックを使っていない」= 直す対象が無かった場合（外部画像の
+    # 持ち込み、最初から全部ブラシで描いた、予測からの昇格）。
+    # **高い値が続くなら、INSID3 のクラスタリングが対象を塊として見えていない。**
+    # tau や解像度を変えるか、そのクラスはクリック選択に向かないと判断する材料。
+    click_correction_rate: float | None = None
+
     def is_seed(self) -> bool:
         return self.kind == SEED
 
@@ -122,6 +129,7 @@ class ReferenceBank:
         mask: np.ndarray,
         source_image: str = "",
         kind: str = SEED,
+        click_correction_rate: float | None = None,
     ) -> Reference:
         """参照を追加して保存する。
 
@@ -130,6 +138,8 @@ class ReferenceBank:
             mask: bool マスク (H, W)。画像と同じ大きさである必要がある。
             source_image: 由来した元画像のパス（表示用）。
             kind: SEED（人が描いた）か ACCEPTED（予測を昇格させた）。
+            click_correction_rate: クリックで取れた領域からのブラシ修正率。
+                クリックを使っていない場合は None。
 
         Raises:
             ValueError: マスクが空、または画像と大きさが違う場合。
@@ -165,11 +175,31 @@ class ReferenceBank:
             area_ratio=float(mask.sum()) / float(mask.size),
             kind=kind,
             created_at=datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+            click_correction_rate=click_correction_rate,
         )
         self.references.append(ref)
         self.save()
         logger.info("参照を追加: class=%s kind=%s id=%s", class_name, kind, ref_id)
         return ref
+
+    def rename_class(self, old_name: str, new_name: str) -> int:
+        """参照のクラス名を付け替え、更新した件数を返す。
+
+        **実体ファイルの名前は変えない。** `image_file` / `mask_file` は索引に
+        そのまま持っているのでファイル名から引く必要がなく、名前は登録時の
+        クラス名の名残でよい。改名のたびに 2 ファイルずつ rename すると、
+        途中で失敗したときに索引だけ進んで実体が見つからなくなり、
+        `_load` が「ファイルの無い参照」として黙って捨ててしまう（＝参照の消失）。
+        """
+        renamed = 0
+        for ref in self.references:
+            if ref.class_name == old_name:
+                ref.class_name = new_name
+                renamed += 1
+        if renamed:
+            self.save()
+            logger.info("参照のクラス名を変更: %s -> %s（%d 件）", old_name, new_name, renamed)
+        return renamed
 
     def remove(self, ref_id: str) -> bool:
         """参照を削除する（実体ファイルも消す）。"""
@@ -196,6 +226,27 @@ class ReferenceBank:
 
     def count(self, class_name: str) -> int:
         return len(self.for_class(class_name))
+
+    def click_correction_rates(self, class_name: str | None = None) -> list[float]:
+        """クリック領域からの修正率を持つ参照の値を集める。
+
+        クリックを使わずに作った参照（None）は含めない。0 件なら空リスト。
+        """
+        pool = self.references if class_name is None else self.for_class(class_name)
+        return [
+            r.click_correction_rate
+            for r in pool
+            if r.click_correction_rate is not None
+        ]
+
+    def mean_click_correction_rate(self, class_name: str | None = None) -> float | None:
+        """クリック領域からの平均修正率。測れた参照が無ければ None。
+
+        **1 件の値より平均を見ること。** 1 枚だけ手こずったのか、
+        そもそもクリック選択が効いていないのかは、続けて見ないと分からない。
+        """
+        rates = self.click_correction_rates(class_name)
+        return sum(rates) / len(rates) if rates else None
 
     def classes_with_references(self) -> set[str]:
         return {r.class_name for r in self.references}

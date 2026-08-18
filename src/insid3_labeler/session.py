@@ -29,6 +29,7 @@ from .store.annotations import (
     Instance,
     instance_from_mask,
     is_auto_derived,
+    is_human_added,
 )
 from .store import rle as rle_codec
 from .store.project import Project
@@ -90,6 +91,10 @@ class LabelSession:
         # 確定させるまでどこにも保存しない。
         self.draft_mask: np.ndarray | None = None
         self.draft_clicks: list[tuple[int, int, int]] = []
+
+        # クリックだけで組み立てた場合のマスク（ブラシ修正を含まない）。
+        # draft_mask との差が「人がどれだけ直したか」になる。
+        self.draft_baseline: np.ndarray | None = None
 
         self._image_cache: OrderedDict[str, np.ndarray] = OrderedDict()
 
@@ -192,6 +197,41 @@ class LabelSession:
         return count
 
     # ------------------------------------------------------------------
+    # クラス
+    # ------------------------------------------------------------------
+
+    def rename_class(self, old_name: str, new_name: str) -> tuple[int, int]:
+        """クラス名を変更し、**参照バンクと保持中の候補も追従させる**。
+
+        `Project.rename_class` はアノテーションしか書き換えない。参照バンクは
+        `Project` からは見えないところにあるので、それだけで済ませると
+        改名した瞬間にそのクラスの参照が旧名の下に取り残され、
+        `bank.count(新名) == 0` になって推論に使えなくなる。旧名はもう
+        クラス一覧に無いので UI からは触れず、**このツールの「学習」が
+        まるごと迷子になる。** だから改名は必ずここを通す。
+
+        Returns:
+            (更新したインスタンス数, 付け替えた参照の件数)
+
+        Raises:
+            ValueError: 存在しないクラス名、または新しい名前が空・重複の場合。
+        """
+        new_name = new_name.strip()
+        # 検証（存在確認・重複確認）は Project 側が行う。弾かれた場合は
+        # 参照バンクにも候補にも触れないまま例外が抜ける。
+        updated = self.project.rename_class(old_name, new_name)
+        renamed = self.bank.rename_class(old_name, new_name)
+
+        # 推論済みで採用前の候補も旧名を抱えている。放っておくと採用した瞬間に
+        # クラス一覧に無い名前のインスタンスができ、エクスポートで黙って落ちる
+        # （画面は「採用 1 件」と出るのに書き出しには入らない）。
+        for candidate in self.candidates:
+            if candidate.class_name == old_name:
+                candidate.class_name = new_name
+
+        return updated, renamed
+
+    # ------------------------------------------------------------------
     # アノテーション
     # ------------------------------------------------------------------
 
@@ -220,11 +260,18 @@ class LabelSession:
         """描きかけの参照マスクとクリック履歴を捨てる。"""
         self.draft_mask = None
         self.draft_clicks = []
+        self.draft_baseline = None
 
     def set_draft_mask(self, mask: np.ndarray | None) -> None:
-        """ブラシで直した結果を描きかけマスクとして取り込む。"""
+        """ブラシで直した結果を描きかけマスクとして取り込む。
+
+        **ベースラインには触らない。** ベースラインはクリックだけで作った形で、
+        ここで入ってくるのは人がそれを直した結果。両者の差が修正率になるので、
+        取り込むたびにベースラインを更新すると差が常に 0 になる。
+        """
         if mask is None:
             self.draft_mask = None
+            self.draft_baseline = None
             return
         mask = np.asarray(mask, dtype=bool)
         self.draft_mask = mask if mask.any() else None
@@ -265,16 +312,22 @@ class LabelSession:
 
         if self.draft_mask is None:
             self.draft_mask = np.zeros(image.shape[:2], dtype=bool)
+        if self.draft_baseline is None or self.draft_baseline.shape != region.shape:
+            self.draft_baseline = np.zeros(image.shape[:2], dtype=bool)
 
         if positive:
             self.draft_mask |= region
+            self.draft_baseline |= region
         else:
             self.draft_mask &= ~region
+            self.draft_baseline &= ~region
 
         self.draft_clicks.append((int(x), int(y), 1 if positive else 0))
 
         if not self.draft_mask.any():
-            self.draft_mask = None
+            # 選択が消えたらやり直し。ベースラインだけ残すと、
+            # 次に塗った内容が「全部が修正」に見える。
+            self.clear_draft()
             return "選択が空になりました。"
 
         # 塊が画像全面に広がるのは、クラスタリングが対象と背景を
@@ -286,6 +339,35 @@ class LabelSession:
                 "tau を下げるか、ブラシで塗ってください。"
             )
         return ""
+
+    def draft_correction_rate(self) -> float | None:
+        """クリックで取れた領域を、人がブラシでどれだけ直したか（0〜1）。
+
+        クリック選択が実用に足るかを測る指標。**高い値が続くなら、
+        INSID3 が対象を 1 つの塊として見えていない**ので、tau や解像度を
+        変えるか、そのクラスはクリックでは指せないと判断することになる。
+
+        分母は **クリックで取れた面積**。レビューの修正率
+        （`_measure_correction`）と同じ考え方で、直した後の面積を分母にすると
+        「消すほど率が上がる」という過大評価になる。
+
+        Returns:
+            0〜1 の修正率。クリックを使っていない場合（ブラシだけで描いた、
+            外部の画像を持ち込んだ）は **None**。0.0 と None は意味が違う
+            ―― 前者は「直す必要が無かった」、後者は「測れない」。
+        """
+        baseline = self.draft_baseline
+        if baseline is None or not baseline.any():
+            return None
+
+        current = self.draft_mask
+        if current is None:
+            current = np.zeros_like(baseline)
+        if current.shape != baseline.shape:
+            return None
+
+        changed = int(np.logical_xor(baseline, current).sum())
+        return float(min(1.0, changed / int(baseline.sum())))
 
     # ------------------------------------------------------------------
     # 参照づくり
@@ -317,12 +399,20 @@ class LabelSession:
             raise ValueError("クラス名が空です")
 
         self.project.add_class(class_name)
+
+        # 修正率は「いま画面で組み立てている選択」に対してだけ意味がある。
+        # 別に用意したマスクを渡された場合は測らない（None のまま）。
+        rate = None
+        if self.draft_mask is not None and np.array_equal(mask, self.draft_mask):
+            rate = self.draft_correction_rate()
+
         ref = self.bank.add(
             class_name,
             image,
             mask,
             source_image=str(self.current_path or ""),
             kind=SEED,
+            click_correction_rate=rate,
         )
 
         count = self.bank.count(class_name)
@@ -343,14 +433,27 @@ class LabelSession:
         annotation.instances.append(
             instance_from_mask(class_name, mask, score=1.0, source=SOURCE_MANUAL)
         )
-        annotation.reviewed = True
         annotation.reference_skipped = False
+
+        # 一括処理が置いた未確認のマスクが同じ画像に残っているなら、確定は立てない。
+        # 「確定済み = 人がその画像の中身を全部見た」という区別が崩れると、
+        # 誰も目を通していない auto マスクが人間確認済みとしてデータセットに入る。
+        # auto_generated の画像はもともと一括処理の対象外なので、確定を立てなくても
+        # あとから上書きされる心配は無い（レビュータブで確認してから確定させる）。
+        unseen_auto = not annotation.reviewed and any(
+            is_auto_derived(inst.source) for inst in annotation.instances
+        )
+        if not unseen_auto:
+            annotation.reviewed = True
+
         self.project.save_annotation(annotation)
 
         # 登録できたら選択は用済み。残すと次の画像で「前の選択が乗っている」
         # 状態になり、別画像のマスクをそのまま登録してしまう。
         self.clear_draft()
 
+        if unseen_auto:
+            return message + " 一括処理の結果が残っているので、レビューで確認してください。"
         return message + " この画像は確定済みにしました。"
 
     def skip_for_reference(self) -> bool:
@@ -618,8 +721,8 @@ class LabelSession:
     def _count_corrections(self, annotation: ImageAnnotation) -> int:
         """自動処理の出力に対して増減した件数。"""
         remaining = sum(1 for i in annotation.instances if is_auto_derived(i.source))
-        manual = sum(1 for i in annotation.instances if i.source == SOURCE_MANUAL)
-        return abs(len(annotation.auto_baseline) - remaining) + manual
+        added = sum(1 for i in annotation.instances if is_human_added(i.source))
+        return abs(len(annotation.auto_baseline) - remaining) + added
 
     # ------------------------------------------------------------------
     # 一括処理
@@ -726,8 +829,11 @@ class LabelSession:
             result.processed += 1
             result.accepted += len(scores)
 
-        # 一括処理は他画像を対象にするので、画面に出ている候補は無効。
+        # 一括処理は他画像を対象にするうえ、表示中の画像のアノテーションも
+        # 作り替える。画面に出ている候補も描きかけの参照マスクも前提が変わるので
+        # 両方捨てる（goto / switch_images_dir と揃える）。
         self.candidates = []
+        self.clear_draft()
         return result
 
     # ------------------------------------------------------------------
